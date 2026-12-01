@@ -2,21 +2,21 @@
 
 Keep Codex remaining quota and expected reset times in view on your Windows desktop. Choose a floating card, screen-edge widget, compact HUD, Taskbar Strip, or system tray summary. Usage is read through your local Codex CLI.
 
-**[Download v0.1.6 for Windows x64](https://github.com/andali89/codex-usage-widget-app/releases/tag/v0.1.6)** · [Release notes](docs/v0.1.6-release-notes.md) · [Documentation](docs/README.md)
+**[Download v0.1.7 for Windows x64](https://github.com/andali89/codex-usage-widget-app/releases/tag/v0.1.7)** · [Release notes](docs/v0.1.7-release-notes.md) · [Documentation](docs/README.md)
 
-An unofficial project, not affiliated with or endorsed by OpenAI. Version **0.1.6** is a public preview. See [known limitations](#known-limitations).
+An unofficial project, not affiliated with or endorsed by OpenAI. Version **0.1.7** is a public preview. See [known limitations](#known-limitations).
 
-**New in v0.1.6** is the Taskbar Strip, which fits two rows of remaining quota and reset times into a compact view. System tray hover also shows both periods.
+**New in v0.1.7** is improved Taskbar Strip recovery after Show Desktop and closing the calendar from the taskbar clock. The strip and system tray hover both show the two quota periods.
 
 ## Download and install
 
-Choose a download from the [v0.1.6 release](https://github.com/andali89/codex-usage-widget-app/releases/tag/v0.1.6).
+Choose a download from the [v0.1.7 release](https://github.com/andali89/codex-usage-widget-app/releases/tag/v0.1.7).
 
 | Download | Use |
 | --- | --- |
-| [Windows installer](https://github.com/andali89/codex-usage-widget-app/releases/download/v0.1.6/Codex.Usage.Widget_0.1.6_x64-setup.exe) | Run the setup executable to install for your Windows account. |
-| [Portable ZIP](https://github.com/andali89/codex-usage-widget-app/releases/download/v0.1.6/Codex.Usage.Widget_0.1.6_x64-portable.zip) | Extract the entire ZIP into a writable folder and run `Usage.exe`. |
-| [SHA-256 checksums](https://github.com/andali89/codex-usage-widget-app/releases/download/v0.1.6/SHA256SUMS.txt) | Verify the installer and portable archive. |
+| [Windows installer](https://github.com/andali89/codex-usage-widget-app/releases/download/v0.1.7/Codex.Usage.Widget_0.1.7_x64-setup.exe) | Run the setup executable to install for your Windows account. |
+| [Portable ZIP](https://github.com/andali89/codex-usage-widget-app/releases/download/v0.1.7/Codex.Usage.Widget_0.1.7_x64-portable.zip) | Extract the entire ZIP into a writable folder and run `Usage.exe`. |
+| [SHA-256 checksums](https://github.com/andali89/codex-usage-widget-app/releases/download/v0.1.7/SHA256SUMS.txt) | Verify the installer and portable archive. |
 
 Requirements:
 
