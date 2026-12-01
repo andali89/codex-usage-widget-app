@@ -1,5 +1,75 @@
 # Taskbar Strip mode and two-row tray hover — implementation evidence
 
+## Taskbar Strip window order and full-screen behavior
+
+The strip requests topmost window order when it fits inside the taskbar. Within the same Windows window band, it can sit above Explorer's taskbar and below an overlapping flyout. Above the taskbar, including placement fallback, it uses the same **Keep desktop widget on top** preference and window-order policy as Floating, Screen Edge, and Compact HUD. Strip-anchored previews and Overview popups stay above the strip. The standard Overview window follows normal desktop window order.
+
+The native coordinator checks in-taskbar order as Start or the network flyout opens and closes. It uses existing foreground, reorder, and window visibility events, pre-filters irrelevant WinEvents before acquiring the hook lock, and combines queued checks. It queries read-only `GetWindowBand` dynamically from `user32.dll` (degrading safely when absent) so higher-band shell flyouts (`StartMenuExperienceHost`, `ShellHost`, `ShellExperienceHost`) never block same-band taskbar recovery or cause cross-band relative insert attempts, while temporary OS band elevation of `Shell_TrayWnd` defers cleanly without futile `SetWindowPos` writes or spurious coordination faults. The strip keeps its position and Windows retains focus. Hidden and DWM-cloaked windows can retain their places in the window order; tracked higher-band flyouts and same-band covers re-evaluate on dismissal, and visible same-band overlapping popups remain above the strip.
+
+A physical taskbar mouse-up schedules a 180 ms settle check because `WH_MOUSE_LL` runs before Explorer processes the click. An intervening clear check preserves that deadline. If a dismissal leaves the order unresolved, the coordinator checks again at 250, 500, and 900 ms after the initial check. It stops when the strip is back above the taskbar, when the watch ends, or when the sequence runs out. Foreground changes and the post-click check can also start a recovery sequence when order remains unresolved. These checks read window order and can reposition the strip in that order without activation. Explicit hide, full-screen suppression, session lock, mode changes, dragging, and widget menu entry cancel pending timed work. The strip observes the full-screen foreground window's dismissal while suppressed, and known Windows shell flyout `CoreWindow` hosts are excluded from full-screen suppression.
+
+The strip and its hover preview hide when a full-screen foreground app covers the strip's monitor, even when shared full-screen suppression is off. A strip-anchored popup closes on entry. The strip returns without activation after coverage ends if it was kept visible. DWM frame bounds exclude invisible resize borders, and an unavailable foreground reading retains the previous result.
+
+### Show Desktop and calendar dismissal cleanup
+
+The user verified that the in-taskbar strip recovered after clicking **Show Desktop** and after clicking the clock a second time to close the calendar, without selecting another application. This verification was on the build before the cleanup. Placement now passes the taskbar handle from the geometry lookup directly to the window-order watcher. If the lookup only finds a reserved work-area band, the strip uses the existing geometry fallback. The repair branches share one diagnostics emitter and retain their existing event and timer behavior.
+
+The Settings text now explains that Windows can cover the in-taskbar strip. On the interactive Windows 11 desktop, Start and Network raised Explorer's taskbar from band 1 to band 6. The strip stayed visible and topmost in band 1, and Explorer's taskbar remained above it after flyout dismissal until the user activated an app window.
+
+The cleanup passed `npm.cmd run build`, `npm.cmd test` (171 tests), and `npm.cmd run rust:fmt`, `rust:check`, `rust:clippy`, and `rust:test` (189 app tests and 3 autostart tests, with the live protocol probe ignored). The rebuilt debug executable passed `--check-native-topmost`, including native popup stacking. The side-by-side release build is `src-tauri/target/release/Usage-strip-cleanup.exe`. A repeat of the two real clicks on that build remains pending because the validation session had no accessible Explorer desktop.
+
+### Recovery under Start and Network flyouts (2026-12-01)
+
+`Usage-bandfix.exe` still reproduced the failure on the interactive desktop. The previous repair returned early when it found an overlapping window and the strip still had its topmost flag, even if a safe position existed immediately above the taskbar. It also canceled an outstanding post-click check on an early clear observation. The new repair verifies both relevant window orders after a move. If the taskbar is in a higher Windows band, it waits for Explorer to release priority before attempting a Z-order write.
+
+For an interactive trace, enable **Settings → Connection & diagnostics → Enable local diagnostic logging**, save, and open the logs folder from that page. In `widget.jsonl`, use `taskbar_strip_order`, `taskbar_strip_watch`, and `taskbar_strip_repair` to compare Start and Network opening, dismissal with Escape or a taskbar click, and the normal app click if the strip is still covered. The records include event source, visibility, suppression, window bands, taskbar order before and after, and repair results. Window titles and handles are excluded. The original isolated validation did not have an Explorer shell. The later interactive trace is summarized above.
+
+| Check | Actual result |
+| --- | --- |
+| `npm.cmd run build` and `npm.cmd test` | Passed, including 171 frontend tests. |
+| `npm.cmd run rust:fmt`, `npm.cmd run rust:check`, `npm.cmd run rust:clippy`, and `npm.cmd run rust:test` | Passed, including 189 app tests and 3 autostart tests. The live protocol probe was ignored. |
+| `src-tauri/target/debug/Usage.exe --check-native-topmost` | Passed with 95 assertions. Simulated flyout fixtures verified in-place ordering below a flyout, the post-click check surviving an early clear observation, delayed recovery without a foreground event, and three follow-ups when taskbar order stayed blocked. Native popup activation was skipped because the session had no foreground window. |
+| `cargo rustc --release --manifest-path src-tauri/Cargo.toml --locked --bin Usage --features tauri/custom-protocol -- -C extra-filename=-strip-recovery` | Passed. The side-by-side binary is at `src-tauri/target/release/Usage-strip-recovery.exe` for interactive verification. |
+
+### Initial topmost validation
+
+| Validation | Result |
+| --- | --- |
+| `npm.cmd run build` and `npm.cmd test` | Passed, including all 171 frontend tests. |
+| `npm.cmd run rust:fmt`, `npm.cmd run rust:check`, `npm.cmd run rust:test`, and `npm.cmd run rust:clippy` | Passed. Rust ran 186 app tests and 3 autostart tests. The live protocol gate was ignored. |
+| `cargo build --manifest-path src-tauri/Cargo.toml --locked --bin Usage --features tauri/custom-protocol` | Passed. Used the existing Cargo toolchain after `npm.cmd run desktop:build -- --debug` could not load the installed Tauri CLI's Windows binding. |
+| `src-tauri/target/debug/Usage.exe --check-native-topmost` | Passed in an isolated Windows 11 session, build 26300. Synthetic windows exercised both placements and desktop preference values, reorder recovery under a higher flyout, native hide/minimize/demotion, full-screen suppression and recovery, unchanged foreground, and explicit hide. An unchanged order produced zero repair writes. Native popup stacking was skipped because the session denied foreground activation. The Rust test verified that full-screen entry closes a strip-anchored popup. See `src-tauri/target/validation/native-topmost/result.log`. |
+
+### Popup dismissal follow-up (2026-11-30)
+
+The reported build recovered after Show Desktop. Start, the network flyout, and taskbar thumbnails could leave the strip covered until another window gained focus. A native fixture confirmed that hide and DWM cloak can leave the predecessor and foreground unchanged.
+
+The rebuilt debug executable passed `src-tauri/target/debug/Usage.exe --check-native-topmost` on isolated Windows 11 build 26300. It recovered within one second after synthetic popup hide, cloak, and destruction without a foreground switch. An overlapping popup kept priority, an unchanged order produced zero repair writes, and a dismissal with another popup still visible fired exactly one timed follow-up. The check also passed both placements at 114% scale, a too-short taskbar fallback, native visibility and style recovery, full-screen exit by resize or hide, and explicit hide. The session denied foreground activation for the native popup stacking fixture.
+
+`npm.cmd run build`, `npm.cmd run rust:fmt`, `npm.cmd run rust:check`, `npm.cmd run rust:test`, and `npm.cmd run rust:clippy` passed. Rust ran 186 app tests and 3 autostart tests with the live protocol check ignored. Live Start, network flyout, thumbnail, popup stacking, multi-monitor, and idle CPU checks remain open on interactive Windows 10 and 11 desktops.
+
+`cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin Usage --features tauri/custom-protocol` passed and produced `src-tauri/target/release/Usage.exe` for interactive retesting.
+
+### Keeping the strip visible while a flyout is open (2026-11-30)
+
+The isolated `Usage.exe --check-native-topmost` run passed on Windows 11 build 26300. At 114% strip scale it confirmed that a taskbar reorder is repaired while a simulated non-overlapping flyout remains open, including when the relative move is deliberately refused. Both repairs preserved strip position and foreground focus. An unchanged order produced zero repair writes. Overlapping popups kept priority, and above-taskbar placement followed the desktop preference with both values, including when an inside-taskbar placement was too short. The native check also passed explicit hide and full-screen suppression and recovery.
+
+`npm.cmd run build`, `npm.cmd test` (171 tests), `npm.cmd run rust:fmt`, `npm.cmd run rust:check`, `npm.cmd run rust:test` (186 app and 3 autostart tests, live protocol gate ignored), and `npm.cmd run rust:clippy` passed. `cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin Usage --features tauri/custom-protocol` rebuilt `src-tauri/target/release/Usage.exe`. The open Start and network flyout cases and Show Desktop still need real desktop testing on Windows 10 and 11.
+
+### Band-aware Start & Network flyout recovery (2026-11-30)
+
+Live Windows 11 testing showed that opening Start or the Network flyout could leave the taskbar covering the in-taskbar strip both while the flyout was open and after dismissing it via `Esc`, a second click on Start/Network, or clicking empty taskbar, until clicking a normal app window. Investigation identified cross-band `strip_cover` / `topmost_above` walks, untracked higher-band flyout dismissals (`EVENT_OBJECT_CLOAKED` / `EVENT_OBJECT_HIDE`), a latched `order.failed` signature that was not cleared on flyout dismissal or foreground transitions, pre-dispatch `WH_MOUSE_LL` taskbar click timing, and missing shell-host `CoreWindow` exclusions in `foreground_window_rect`.
+
+| Validation | Result |
+| --- | --- |
+| `npm.cmd run rust:fmt`, `npm.cmd run rust:check`, `npm.cmd run rust:clippy` | Passed (`-D warnings`). |
+| `npm.cmd run rust:test` | Passed — 189 app tests + 3 `auto-launch` tests (1 live probe ignored), including 3 new `native_windows::tests` covering `StripOrder` flyout ring tracking, `same_band_values`, and Windows shell `CoreWindow` host filtering. |
+| `npm.cmd run build` and `npm.cmd test` | Passed — TypeScript check, Vite production bundle, and 171 / 171 frontend tests. |
+| `src-tauri/target/debug/Usage.exe --check-native-topmost` | Passed (`native-check result=pass` in `src-tauri/target/validation/native-topmost/result.log`), including new `strip_band_check` assertions verifying recovery above the taskbar with an overlapping higher-band flyout, zero writes and zero `window_diagnostic` fault while the taskbar is band-elevated, automatic recovery on flyout cloak without a foreground switch, and zero steady-state follow-up timers. Native popup stacking remained skipped because the unattended session denied foreground activation. |
+| Side-by-side release build (`cargo rustc --release ... -C extra-filename=-bandfix`) | Passed; produced `src-tauri/target/release/Usage-bandfix.exe` (`Usage.exe` was locked by an active instance). |
+
+Interactive Windows 10 and 11 desktop verification remains required for live Start and Network flyout open/close (`Esc`, second click, empty taskbar, desktop, and normal app window) and optional `taskbar_strip_order` diagnostic log inspection.
+
 Date: 2026-11-27
 Specification: [Two-line taskbar strip design](taskbar-two-line-display-design.md) (Phase 1 §§1–6 & §8, §5.2 opt-in unparented in-taskbar transparent overlay, and §7.1 two-row tray hover preview and native tooltip; §7.2 dynamic RGBA tray icon remains deferred).
 Application version baseline: **0.1.5** (settings schema **13 → 14**). No dependencies, lockfiles, Tauri capabilities, Codex protocol reads, or installer/release artifacts were changed.
@@ -133,5 +203,6 @@ Automated synthetic checks do not replace manual verification on real Windows 10
 - [ ] **DPI & Text Scaling:** Verify crisp alignment and zero clipping at 100%, 125%, 150%, 175%, and 200% DPI and Windows Text Scale 100%–225%, plus worst-case strings (`100%`, `99.9%`, `<1%`, `23h59m`, `6d23h`, `due?`).
 - [ ] **Windows High Contrast / Contrast Themes:** Confirm forced-colors legibility on Taskbar Strip and two-row Tray Hover Preview.
 - [ ] **Multi-monitor & Taskbar edge cases:** Drag across mixed-DPI monitors, snap/release, *Reset position*, auto-hide taskbar behavior, and fullscreen video/game suppression.
-- [ ] **Explorer restart recovery:** Restart `explorer.exe` via Task Manager while Taskbar Strip is active and verify automatic re-docking and polarity refresh on `TaskbarCreated`.
+- [ ] **Explorer restart recovery.** Restart `explorer.exe` via Task Manager while Taskbar Strip is active and verify automatic re-docking and polarity refresh on `TaskbarCreated`.
+- [ ] **Window order and recovery on Windows 10 and 11.** For both placements and both desktop topmost preference values, exercise taskbar thumbnails, Start, clock and notification flyouts, the Show Desktop button, and `Win+D`. Confirm Windows controls stay usable, the strip recovers within one second, and focus and appearance stay stable. Exercise full-screen entry and exit on each available monitor. Record Windows builds and compare idle CPU with the baseline. If recovery misses the target, capture which Windows events fired.
 - [ ] **Two-row Tray Hover Preview & native tooltip:** Verify real pointer hover timing, `windows.hoverEnabled` toggle, click-to-Overview, and native Win32 tooltip display when tooltip fallback is active.

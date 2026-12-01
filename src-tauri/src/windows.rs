@@ -73,6 +73,7 @@ pub enum Input {
     },
     Layout,
     Environment,
+    StripForegroundDismissed,
     ExternalForeground,
     Lock(bool),
     Reconcile,
@@ -168,6 +169,8 @@ pub struct Windows {
     now: u64,
     pub minimized: bool,
     pub foreground_fullscreen: bool,
+    last_strip_foreground: Option<Rect>,
+    watching_strip: bool,
     dashboard_sequence: u64,
     pub dashboard_request: Option<DashboardRequest>,
     drag_session: Option<DragSession>,
@@ -253,6 +256,8 @@ impl Windows {
             now: 0,
             minimized: false,
             foreground_fullscreen: native::foreground_fullscreen(),
+            last_strip_foreground: None,
+            watching_strip: false,
             dashboard_sequence: 0,
             dashboard_request: None,
             drag_session: None,
@@ -436,7 +441,8 @@ impl Windows {
         false
     }
     fn external_foreground(&mut self, settings: &Settings) {
-        if (settings.windows.always_on_top || self.taskbar_overlay_active)
+        if !self.taskbar_overlay_active
+            && settings.windows.always_on_top
             && self.interaction.compact_visible()
             && !self.interaction.state.dragging
         {
@@ -689,6 +695,12 @@ impl Windows {
                     self.environment(app, settings);
                 }
             }
+            Input::StripForegroundDismissed => {
+                if settings.mode == DisplayMode::TaskbarStrip {
+                    self.last_strip_foreground = None;
+                    self.environment(app, settings);
+                }
+            }
             Input::ExternalForeground => {
                 if !self.interaction.state.dragging {
                     self.environment(app, settings);
@@ -906,7 +918,7 @@ impl Windows {
                                         width: work_area.size.width as f64,
                                         height: work_area.size.height as f64,
                                     };
-                                    if let Some(band) =
+                                    if let Some((band, _)) =
                                         native::taskbar_band(monitor_rect, work_rect)
                                     {
                                         let max_x =
@@ -984,15 +996,39 @@ impl Windows {
                 }),
             }
         };
-        let fullscreen = covers(self.monitor(app, settings).ok());
+        if settings.mode != DisplayMode::TaskbarStrip {
+            self.interaction
+                .suppress(self.locked || covers(self.monitor(app, settings).ok()));
+        }
         let tray_fullscreen = covers(
             self.tray
                 .and_then(|t| app.monitor_from_point(t.x, t.y).ok().flatten())
                 .or_else(|| app.primary_monitor().ok().flatten()),
         );
-        self.interaction.suppress(self.locked || fullscreen);
         self.interaction
             .suppress_tray(self.locked || tray_fullscreen);
+    }
+
+    fn shell_topmost(&self, settings: &Settings) -> bool {
+        self.taskbar_overlay_active || settings.windows.always_on_top
+    }
+
+    fn strip_fullscreen(&mut self, foreground: Result<Option<Rect>, &'static str>, monitor: Rect) {
+        if let Ok(rect) = foreground {
+            self.last_strip_foreground = rect;
+        }
+        let fullscreen = self
+            .last_strip_foreground
+            .is_some_and(|rect| rect.covers_monitor(monitor));
+        self.interaction.suppress(self.locked || fullscreen);
+        if fullscreen
+            && self.detail_anchor == Surface::Shell
+            && self.interaction.state.detail == DetailState::Popup
+        {
+            self.pending_focus = None;
+            self.focus_due = None;
+            self.interaction.close_detail();
+        }
     }
     fn ensure(
         &mut self,
@@ -1197,7 +1233,7 @@ impl Windows {
         if settings.mode == DisplayMode::TaskbarStrip
             && settings.widget_appearance.taskbar_strip_in_taskbar
         {
-            if let Some(band) = native::taskbar_band(monitor_rect, work) {
+            if let Some((band, _)) = native::taskbar_band(monitor_rect, work) {
                 if let Some(default_rect) = geometry::taskbar_overlay_rect(
                     band,
                     (width, height),
@@ -1377,6 +1413,31 @@ impl Windows {
             self.pending_focus = None;
         }
         let monitor = self.monitor(app, settings)?;
+        let monitor_rect = Rect {
+            x: monitor.position().x as f64,
+            y: monitor.position().y as f64,
+            width: monitor.size().width as f64,
+            height: monitor.size().height as f64,
+        };
+        let strip = settings.mode == DisplayMode::TaskbarStrip;
+        if strip {
+            self.strip_fullscreen(native::foreground_rect(), monitor_rect);
+        } else {
+            self.last_strip_foreground = None;
+        }
+        let strip_requested = strip && !self.interaction.state.hidden && !self.locked;
+        if self.watching_strip && !strip_requested {
+            if let Some(shell) = app.get_webview_window("shell") {
+                native::watch_strip(&shell, None, false, false)?;
+            }
+            self.watching_strip = false;
+        }
+        if strip_requested && self.interaction.state.suppressed {
+            if let Some(shell) = app.get_webview_window("shell") {
+                self.watching_strip = true;
+                native::watch_strip(&shell, Some(0), false, true)?;
+            }
+        }
         let scale = monitor.scale_factor();
         let area = monitor.work_area();
         let work = Rect {
@@ -1399,12 +1460,13 @@ impl Windows {
         };
         let mut taskbar_bar = None;
         if settings.mode != DisplayMode::SystemTray && self.interaction.compact_visible() {
-            let initial_topmost = settings.windows.always_on_top
-                || (settings.mode == DisplayMode::TaskbarStrip
-                    && settings.widget_appearance.taskbar_strip_in_taskbar);
-            if let Some(shell) =
-                self.ensure(app, "shell", self.shell_size, service, initial_topmost)?
-            {
+            if let Some(shell) = self.ensure(
+                app,
+                "shell",
+                self.shell_size,
+                service,
+                settings.windows.always_on_top,
+            )? {
                 let outer_size = native::content_outer_size(&shell, self.shell_size, scale)?;
                 let placement = settings
                     .windows
@@ -1412,12 +1474,6 @@ impl Windows {
                     .get(settings.mode.key())
                     .cloned()
                     .unwrap_or_default();
-                let monitor_rect = Rect {
-                    x: monitor.position().x as f64,
-                    y: monitor.position().y as f64,
-                    width: monitor.size().width as f64,
-                    height: monitor.size().height as f64,
-                };
                 let (safety, uncertain) = native::taskbar_safety(monitor_rect);
                 self.gap_constraints = geometry::gap_constraints(
                     work,
@@ -1464,7 +1520,7 @@ impl Windows {
                 let overlay = if settings.mode == DisplayMode::TaskbarStrip
                     && settings.widget_appearance.taskbar_strip_in_taskbar
                 {
-                    native::taskbar_band(monitor_rect, work).and_then(|band| {
+                    native::taskbar_band(monitor_rect, work).and_then(|(band, handle)| {
                         geometry::taskbar_overlay_rect(
                             band,
                             outer_size,
@@ -1473,17 +1529,18 @@ impl Windows {
                             placement.x,
                             anchors.horizontal,
                         )
-                        .map(|rect| (band.bar, rect))
+                        .map(|rect| (band.bar, rect, handle))
                     })
                 } else {
                     None
                 };
-                let mut rect = if let Some((bar, overlay_rect)) = overlay {
+                let (mut rect, taskbar_handle) = if let Some((bar, overlay_rect, handle)) = overlay
+                {
                     self.taskbar_overlay_active = true;
                     taskbar_bar = Some(bar);
-                    overlay_rect
+                    (overlay_rect, handle)
                 } else {
-                    geometry::resolve_anchors(
+                    let desktop_rect = geometry::resolve_anchors(
                         Rect {
                             x: work.x + placement.x * scale,
                             y: work.y + placement.y * scale,
@@ -1496,14 +1553,19 @@ impl Windows {
                         free.margins,
                         (settings.mode == DisplayMode::ScreenEdge)
                             .then_some(settings.windows.edge_side == EdgeSide::Right),
-                    )
+                    );
+                    (desktop_rect, None)
                 };
+                if self.watching_strip && !self.taskbar_overlay_active {
+                    native::watch_strip(&shell, None, false, false)?;
+                    self.watching_strip = false;
+                }
                 native::configure(
                     &shell,
                     native::WindowPolicy {
                         tool: true,
                         no_activate: false,
-                        topmost: settings.windows.always_on_top || self.taskbar_overlay_active,
+                        topmost: self.shell_topmost(settings),
                         shadow: false,
                         standard: None,
                     },
@@ -1537,12 +1599,18 @@ impl Windows {
                     )?;
                 }
                 if self.interaction.compact_visible() && self.ready_shell.is_some() {
-                    native::show_without_activation(&shell)?;
                     if self.taskbar_overlay_active {
-                        if raise_shell || !native::is_above_taskbar(&shell, monitor_rect) {
-                            native::raise_above_taskbar(&shell)?;
-                        }
-                    } else if raise_shell {
+                        self.watching_strip = true;
+                        native::watch_strip(
+                            &shell,
+                            Some(taskbar_handle.unwrap_or(0)),
+                            state.dragging,
+                            false,
+                        )?;
+                    } else {
+                        native::show_without_activation(&shell)?;
+                    }
+                    if raise_shell && !self.taskbar_overlay_active {
                         native::raise_without_activation(&shell)?;
                     }
                     trigger = Some(rect);
@@ -1584,6 +1652,7 @@ impl Windows {
             width: anchor_area.size.width as f64,
             height: anchor_area.size.height as f64,
         };
+        let shell_topmost = self.shell_topmost(settings);
         let mut preview_bounds = None;
         if state.shell != ShellState::Compact
             && !(if state.preview_source == Surface::Tray {
@@ -1595,7 +1664,6 @@ impl Windows {
             && !state.menu_open
         {
             if let Some(trigger) = trigger {
-                let shell_topmost = settings.windows.always_on_top || self.taskbar_overlay_active;
                 if let Some(preview) = self.ensure(
                     app,
                     "preview",
@@ -1656,14 +1724,14 @@ impl Windows {
             native::hide(&preview);
         }
         let mut popup = None;
-        let shell_topmost = settings.windows.always_on_top || self.taskbar_overlay_active;
+        let popup_topmost = shell_topmost;
         let main = if state.detail != DetailState::Closed {
             self.ensure(
                 app,
                 "main",
                 (620.0, 640.0),
                 service,
-                state.detail == DetailState::Popup && shell_topmost,
+                state.detail == DetailState::Popup && popup_topmost,
             )?
         } else {
             app.get_webview_window("main")
@@ -1685,7 +1753,7 @@ impl Windows {
                     native::WindowPolicy {
                         tool: !standard,
                         no_activate: false,
-                        topmost: !standard && shell_topmost,
+                        topmost: !standard && popup_topmost,
                         shadow,
                         standard: Some(standard),
                     },
@@ -2185,6 +2253,62 @@ mod tests {
     }
 
     #[test]
+    fn inside_strip_forces_topmost_and_above_strip_uses_desktop_policy() {
+        let mut settings = Settings {
+            mode: DisplayMode::TaskbarStrip,
+            ..Settings::default()
+        };
+        let mut windows = Windows::new(&settings, false);
+        settings.widget_appearance.taskbar_strip_in_taskbar = true;
+        for in_taskbar in [false, true] {
+            windows.taskbar_overlay_active = in_taskbar;
+            for preference in [false, true] {
+                settings.windows.always_on_top = preference;
+                assert_eq!(windows.shell_topmost(&settings), in_taskbar || preference);
+            }
+        }
+        windows.external_foreground(&settings);
+        assert_eq!(windows.pending_raise, None);
+        windows.taskbar_overlay_active = false;
+        windows.external_foreground(&settings);
+        assert_eq!(windows.pending_raise, Some(DisplayMode::TaskbarStrip));
+    }
+
+    #[test]
+    fn strip_suppression_tracks_its_monitor_and_preserves_explicit_hide() {
+        let mut settings = Settings {
+            mode: DisplayMode::TaskbarStrip,
+            ..Settings::default()
+        };
+        settings.windows.suppress_fullscreen = false;
+        let mut windows = Windows::new(&settings, false);
+        let monitor = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let second = Rect {
+            x: 1920.0,
+            ..monitor
+        };
+        windows.detail_anchor = Surface::Shell;
+        windows.interaction.open_detail(false);
+        windows.strip_fullscreen(Ok(Some(second)), monitor);
+        assert!(windows.interaction.compact_visible());
+        assert_eq!(windows.interaction.state.detail, DetailState::Popup);
+        windows.strip_fullscreen(Ok(Some(monitor)), monitor);
+        assert!(!windows.interaction.compact_visible());
+        assert_eq!(windows.interaction.state.detail, DetailState::Closed);
+        windows.strip_fullscreen(Err("no-foreground"), monitor);
+        assert!(windows.interaction.state.suppressed);
+        windows.interaction.hidden(true);
+        windows.strip_fullscreen(Ok(None), monitor);
+        assert!(!windows.interaction.state.suppressed);
+        assert!(!windows.interaction.compact_visible());
+    }
+
+    #[test]
     fn default_anchors_put_taskbar_strip_at_bottom_right() {
         assert_eq!(
             default_anchors(DisplayMode::TaskbarStrip),
@@ -2212,7 +2336,6 @@ mod tests {
             DisplayMode::Floating,
             DisplayMode::ScreenEdge,
             DisplayMode::CompactHud,
-            DisplayMode::TaskbarStrip,
         ] {
             let mut settings = Settings {
                 mode,

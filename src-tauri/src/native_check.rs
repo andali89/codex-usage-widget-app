@@ -83,6 +83,8 @@ pub fn validation_directory() -> std::path::PathBuf {
             "native-compact-options"
         } else if appearance_requested() {
             "native-appearance"
+        } else if topmost_requested() {
+            "native-topmost"
         } else {
             "native-sizing"
         })
@@ -109,7 +111,7 @@ pub fn diagnostics_requested() -> bool {
     cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--check-native-diagnostics")
 }
 pub fn presentation_requested() -> bool {
-    diagnostics_requested() || appearance_requested() || sizing_requested()
+    diagnostics_requested() || appearance_requested() || sizing_requested() || topmost_requested()
 }
 pub fn fixture_usage() -> crate::model::Usage {
     let now = crate::model::now_ms();
@@ -253,7 +255,13 @@ pub fn start(app: AppHandle, service: Service) {
         } else if appearance_requested() {
             appearance_check(&app, &service).await
         } else if topmost_requested() {
-            reveal_check(&app, &service).await
+            async {
+                reveal_check(&app, &service).await?;
+                #[cfg(debug_assertions)]
+                strip_check(&app, &service).await?;
+                Ok(())
+            }
+            .await
         } else if sizing_requested()
             && std::env::args().any(|arg| arg == "--probe-native-activation")
         {
@@ -2820,6 +2828,731 @@ async fn reveal_check(app: &AppHandle, service: &Service) -> Result<(), String> 
     })
     .map_err(|_| "stacking-probe-destroy")?;
     require(true, "hidden-mode-selection-and-reselection")
+}
+
+#[cfg(debug_assertions)]
+static STRIP_PROBES: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+#[cfg(debug_assertions)]
+pub fn strip_probe_handle(foreground: bool) -> usize {
+    STRIP_PROBES[usize::from(foreground)].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(debug_assertions)]
+async fn strip_probe_ui<T: Send + 'static>(
+    app: &AppHandle,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = send.send(operation());
+    })
+    .map_err(|_| "strip-probe-thread")?;
+    receive.await.map_err(|_| "strip-probe-completion".into())
+}
+
+#[cfg(debug_assertions)]
+async fn strip_check(app: &AppHandle, service: &Service) -> Result<(), String> {
+    use crate::native_windows as native;
+    use std::{ptr::null_mut, sync::atomic::Ordering::Relaxed};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    let monitor = app
+        .primary_monitor()
+        .map_err(|_| "strip-probe-monitor")?
+        .ok_or("strip-probe-monitor")?;
+    let p = *monitor.position();
+    let s = *monitor.size();
+    let bar_height = (56.0 * monitor.scale_factor()).round() as i32;
+    let make_window = move |style, x, y, width, height| unsafe {
+        CreateWindowExW(
+            style,
+            windows_sys::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+            null_mut(),
+        ) as usize
+    };
+    let (bar, flyout, other_popup, full) = strip_probe_ui(app, move || {
+        let bar_y = p.y + s.height as i32 - bar_height;
+        let passive = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let bar = make_window(passive, p.x, bar_y, s.width as i32, bar_height);
+        let flyout = make_window(passive, p.x, bar_y - 32, s.width as i32, 30);
+        let other_popup = make_window(passive, p.x, bar_y - 32, 30, 30);
+        let full = make_window(WS_EX_TOOLWINDOW, p.x + 50, p.y + 50, 320, 240);
+        unsafe { ShowWindow(bar as _, SW_SHOWNOACTIVATE) };
+        STRIP_PROBES[0].store(bar, Relaxed);
+        (bar, flyout, other_popup, full)
+    })
+    .await?;
+    let result = async {
+        require(
+            bar != 0 && flyout != 0 && other_popup != 0 && full != 0,
+            "taskbar-strip-probe-windows",
+        )?;
+        for desktop_topmost in [false, true] {
+            for inside in [false, true] {
+                let mut settings = service.snapshot().await?.settings;
+                settings.mode = DisplayMode::TaskbarStrip;
+                settings.widget_appearance.taskbar_strip_in_taskbar = inside;
+                settings.widget_appearance.taskbar_strip_scale_percent = 114;
+                settings.windows.always_on_top = desktop_topmost;
+                settings.windows.suppress_fullscreen = false;
+                settings
+                    .windows
+                    .placements
+                    .remove(DisplayMode::TaskbarStrip.key());
+                save_settings(service, settings).await?;
+                wait(app, service, "strip-placement", |state| {
+                    visible(app, "shell") && state.appearance.taskbar_overlay_active == inside
+                })
+                .await?;
+                require(
+                    styles(app, "shell")
+                        .is_some_and(|s| (s & WS_EX_TOPMOST != 0) == (inside || desktop_topmost)),
+                    "taskbar-strip-topmost-follows-effective-placement",
+                )?;
+            }
+        }
+        let shell_window = app.get_webview_window("shell").ok_or("strip-shell")?;
+        let shell = shell_window.hwnd().map_err(|_| "strip-shell-handle")?.0 as usize;
+        let original_position = shell_window
+            .outer_position()
+            .map_err(|_| "strip-position")?;
+        let position_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        let foreground = unsafe { GetForegroundWindow() } as usize;
+        let displaced = strip_probe_ui(app, move || unsafe {
+            SetWindowPos(
+                flyout as _,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                position_flags | SWP_SHOWWINDOW,
+            ) != 0
+                && SetWindowPos(bar as _, flyout as _, 0, 0, 0, 0, position_flags) != 0
+                && handles_above(bar, shell)
+        })
+        .await?;
+        require(displaced, "taskbar-strip-reorder-fixture")?;
+        wait(app, service, "strip-reorder-event", |_| {
+            handles_above(shell, bar)
+        })
+        .await?;
+        require(
+            handles_above(flyout, shell)
+                && unsafe {
+                    IsWindowVisible(flyout as _) != 0
+                        && GetForegroundWindow() as usize == foreground
+                }
+                && shell_window
+                    .outer_position()
+                    .is_ok_and(|position| position == original_position),
+            "taskbar-strip-reorders-in-place-while-flyout-is-open",
+        )?;
+
+        let displaced = strip_probe_ui(app, move || unsafe {
+            native::reject_next_strip_relative_move();
+            SetWindowPos(bar as _, flyout as _, 0, 0, 0, 0, position_flags) != 0
+                && handles_above(bar, shell)
+        })
+        .await?;
+        require(displaced, "taskbar-strip-relative-refusal-fixture")?;
+        wait(
+            app,
+            service,
+            "strip-reorder-after-rejected-relative-move",
+            |_| handles_above(shell, bar) && handles_above(shell, flyout),
+        )
+        .await?;
+        require(
+            unsafe {
+                IsWindowVisible(flyout as _) != 0 && GetForegroundWindow() as usize == foreground
+            } && shell_window
+                .outer_position()
+                .is_ok_and(|position| position == original_position),
+            "taskbar-strip-topmost-fallback-keeps-position-and-focus",
+        )?;
+
+        let before = native::strip_writes();
+        service.dispatch(Action::Window(Input::Environment));
+        let _ = service.snapshot().await?;
+        require(
+            native::strip_writes() == before,
+            "taskbar-strip-unchanged-has-no-writes",
+        )?;
+
+        let follow_ups = native::strip_follow_ups();
+        strip_probe_ui(app, native::strip_probe_click_settle).await?;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait(app, service, "strip-post-click-check", |_| {
+                native::strip_follow_ups() > follow_ups
+            }),
+        )
+        .await
+        .map_err(|_| "strip-clear-reorder-canceled-post-click-check")??;
+        require(
+            native::strip_writes() == before,
+            "taskbar-strip-keeps-post-click-check-after-clear-reorder",
+        )?;
+
+        for change in [SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL] {
+            strip_probe_ui(app, move || unsafe {
+                if change == SW_SHOWNORMAL {
+                    SetWindowPos(shell as _, HWND_NOTOPMOST, 0, 0, 0, 0, position_flags);
+                } else {
+                    ShowWindow(shell as _, change);
+                }
+            })
+            .await?;
+            wait(app, service, "strip-native-state-repair", |_| unsafe {
+                IsWindowVisible(shell as _) != 0
+                    && IsIconic(shell as _) == 0
+                    && GetWindowLongPtrW(shell as _, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
+                    && handles_above(shell, bar)
+            })
+            .await
+            .map_err(|err| {
+                format!(
+                    "{err}-show-command-{change}-cover-{}",
+                    match native::strip_observed_cover() {
+                        Some(handle) if handle == flyout => "fixture-flyout",
+                        Some(handle) if handle == other_popup => "fixture-other-popup",
+                        Some(_) => "other",
+                        None => "none",
+                    }
+                )
+            })?;
+        }
+        require(
+            unsafe { GetForegroundWindow() } as usize == foreground,
+            "taskbar-strip-restores-native-state-without-focus",
+        )?;
+
+        strip_band_check(app, service, shell, bar, flyout).await?;
+        strip_dismissal_check(app, service, shell, bar, flyout, other_popup).await?;
+
+        strip_probe_ui(app, move || unsafe {
+            SetWindowPos(
+                bar as _,
+                null_mut(),
+                p.x,
+                p.y + s.height as i32 - bar_height / 2,
+                s.width as i32,
+                bar_height / 2,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        })
+        .await?;
+        service.dispatch(Action::Window(Input::Layout));
+        wait(app, service, "strip-placement-fallback", |state| {
+            state.settings.widget_appearance.taskbar_strip_in_taskbar
+                && !state.appearance.taskbar_overlay_active
+                && visible(app, "shell")
+        })
+        .await?;
+        strip_probe_ui(app, move || unsafe {
+            SetWindowPos(shell as _, HWND_NOTOPMOST, 0, 0, 0, 0, position_flags)
+        })
+        .await?;
+        wait(app, service, "strip-fallback-repair", |_| {
+            styles(app, "shell").is_some_and(|s| s & WS_EX_TOPMOST != 0)
+        })
+        .await?;
+        require(true, "taskbar-strip-fallback-stays-topmost")?;
+        let mut settings = service.snapshot().await?.settings;
+        settings.windows.always_on_top = false;
+        save_settings(service, settings).await?;
+        wait(
+            app,
+            service,
+            "strip-fallback-desktop-topmost-disabled",
+            |state| {
+                !state.appearance.taskbar_overlay_active
+                    && visible(app, "shell")
+                    && styles(app, "shell").is_some_and(|s| s & WS_EX_TOPMOST == 0)
+            },
+        )
+        .await?;
+        require(true, "taskbar-strip-fallback-follows-desktop-preference")?;
+
+        let shell_focused = strip_probe_ui(app, move || unsafe {
+            SetForegroundWindow(shell as _);
+            GetForegroundWindow() as usize == shell
+        })
+        .await?;
+        if shell_focused {
+            service.dispatch(Action::Window(Input::Close));
+            let _ = service.snapshot().await?;
+            service.dispatch(Action::Window(Input::InspectPopup));
+            wait(app, service, "strip-popup-ready", |state| {
+                state.presentation.detail == DetailState::Popup && visible(app, "main")
+            })
+            .await?;
+            require(
+                handles_above(
+                    app.get_webview_window("main")
+                        .ok_or("strip-popup")?
+                        .hwnd()
+                        .map_err(|_| "strip-popup-handle")?
+                        .0 as usize,
+                    shell,
+                ),
+                "taskbar-strip-popup-above-shell",
+            )?;
+        } else {
+            record(
+                "native-check taskbar-strip-popup-above-shell=skipped foreground-unavailable"
+                    .into(),
+            );
+        }
+
+        // Use a real DWM frame and location events in a desktop that can deny
+        // test foreground activation. Read the actual foreground separately.
+        let foreground = unsafe { GetForegroundWindow() } as usize;
+        strip_probe_ui(app, move || unsafe {
+            SetWindowPos(
+                full as _,
+                HWND_TOP,
+                p.x,
+                p.y,
+                s.width as i32,
+                s.height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            STRIP_PROBES[1].store(full, Relaxed);
+        })
+        .await?;
+        service.dispatch(Action::Window(Input::Environment));
+        wait(app, service, "strip-fullscreen-entry", |state| {
+            state.presentation.suppressed
+                && state.presentation.detail == DetailState::Closed
+                && !visible(app, "shell")
+        })
+        .await?;
+        strip_probe_ui(app, move || unsafe {
+            SetWindowPos(
+                full as _,
+                HWND_TOP,
+                p.x + 50,
+                p.y + 50,
+                320,
+                240,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        })
+        .await?;
+        wait(app, service, "strip-fullscreen-exit", |state| {
+            !state.presentation.suppressed && visible(app, "shell")
+        })
+        .await?;
+        require(
+            unsafe { GetForegroundWindow() } as usize == foreground,
+            "taskbar-strip-fullscreen-exit-preserves-foreground",
+        )?;
+        let follow_ups = native::strip_follow_ups();
+        strip_probe_ui(app, move || unsafe {
+            SetWindowPos(
+                full as _,
+                HWND_TOP,
+                p.x,
+                p.y,
+                s.width as i32,
+                s.height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        })
+        .await?;
+        wait(app, service, "strip-fullscreen-before-hide", |state| {
+            state.presentation.suppressed && !visible(app, "shell")
+        })
+        .await?;
+        strip_probe_ui(app, move || unsafe { ShowWindow(full as _, SW_HIDE) }).await?;
+        wait(app, service, "strip-fullscreen-hide-exit", |state| {
+            !state.presentation.suppressed && visible(app, "shell")
+        })
+        .await?;
+        require(
+            native::strip_follow_ups() == follow_ups
+                && unsafe { GetForegroundWindow() } as usize == foreground,
+            "taskbar-strip-hidden-fullscreen-source-releases-without-timer",
+        )?;
+
+        service.dispatch(Action::Window(Input::Request(
+            Surface::Tray,
+            Request::ToggleHidden,
+        )));
+        wait(app, service, "strip-explicit-hide", |state| {
+            state.presentation.hidden && !visible(app, "shell")
+        })
+        .await?;
+        let before = native::strip_writes();
+        strip_probe_ui(app, move || unsafe {
+            SetWindowPos(bar as _, HWND_TOPMOST, 0, 0, 0, 0, position_flags)
+        })
+        .await?;
+        service.dispatch(Action::Window(Input::Environment));
+        let _ = service.snapshot().await?;
+        require(
+            !visible(app, "shell") && native::strip_writes() == before,
+            "taskbar-strip-explicit-hide-disables-repairs",
+        )
+    }
+    .await;
+    strip_probe_ui(app, move || {
+        native::set_simulated_higher_band(0, 0);
+        native::set_simulated_higher_band(1, 0);
+        for handle in &STRIP_PROBES {
+            handle.store(0, Relaxed);
+        }
+        for handle in [bar, flyout, other_popup, full] {
+            unsafe { DestroyWindow(handle as _) };
+        }
+    })
+    .await?;
+    result
+}
+
+#[cfg(debug_assertions)]
+async fn strip_band_check(
+    app: &AppHandle,
+    service: &Service,
+    shell: usize,
+    bar: usize,
+    flyout: usize,
+) -> Result<(), String> {
+    use crate::native_windows as native;
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: windows_sys::Win32::Foundation::HWND,
+            attribute: u32,
+            value: *const u32,
+            size: u32,
+        ) -> i32;
+    }
+    const DWMWA_CLOAK: u32 = 13;
+    let foreground = unsafe { GetForegroundWindow() } as usize;
+    let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE;
+
+    // 1. A higher-band overlapping flyout (e.g., transparent XAML CoreWindow)
+    // must not block same-band recovery above the taskbar.
+    let displaced = strip_probe_ui(app, move || unsafe {
+        native::set_simulated_higher_band(0, flyout);
+        let mut bounds = RECT::default();
+        GetWindowRect(shell as _, &mut bounds) != 0
+            && SetWindowPos(
+                flyout as _,
+                HWND_TOPMOST,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) != 0
+            && SetWindowPos(bar as _, flyout as _, 0, 0, 0, 0, flags) != 0
+            && handles_above(bar, shell)
+    })
+    .await?;
+    require(displaced, "taskbar-strip-higher-band-flyout-fixture")?;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait(app, service, "strip-ignores-higher-band-cover", |_| {
+            handles_above(shell, bar)
+        }),
+    )
+    .await
+    .map_err(|_| "strip-higher-band-flyout-recovery-timeout")??;
+    require(
+        native::strip_observed_cover().is_none()
+            && !native::strip_taskbar_elevated()
+            && unsafe { GetForegroundWindow() } as usize == foreground,
+        "taskbar-strip-recovers-above-taskbar-with-higher-band-flyout",
+    )?;
+    strip_probe_ui(app, move || unsafe {
+        ShowWindow(flyout as _, SW_HIDE);
+        native::set_simulated_higher_band(0, 0);
+    })
+    .await?;
+
+    // 2. When Windows temporarily elevates Shell_TrayWnd to a higher band while
+    // a non-overlapping Start/Network flyout is open, defer without writes or
+    // coordination faults, then recover after a delayed return to the same band.
+    let elevated = strip_probe_ui(app, move || unsafe {
+        native::set_simulated_higher_band(0, bar);
+        native::set_simulated_higher_band(1, flyout);
+        let mut bar_rect = RECT::default();
+        GetWindowRect(bar as _, &mut bar_rect) != 0
+            && SetWindowPos(
+                flyout as _,
+                HWND_TOPMOST,
+                bar_rect.left,
+                bar_rect.top - 40,
+                320,
+                32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) != 0
+            && SetWindowPos(bar as _, flyout as _, 0, 0, 0, 0, flags) != 0
+            && handles_above(bar, shell)
+    })
+    .await?;
+    require(elevated, "taskbar-strip-elevated-band-fixture")?;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait(app, service, "strip-detects-elevated-taskbar", |_| {
+            native::strip_taskbar_elevated()
+        }),
+    )
+    .await
+    .map_err(|_| "strip-elevated-taskbar-timeout")??;
+    let writes_while_elevated = native::strip_writes();
+    service.dispatch(Action::Window(Input::Environment));
+    let snapshot = service.snapshot().await?;
+    require(
+        snapshot.window_diagnostic.is_none() && native::strip_writes() == writes_while_elevated,
+        "taskbar-strip-elevated-band-defers-without-fault-or-writes",
+    )?;
+
+    let follow_ups_before_dismissal = native::strip_follow_ups();
+    let dismissed = strip_probe_ui(app, move || unsafe {
+        let predecessor = GetWindow(bar as _, GW_HWNDPREV);
+        DwmSetWindowAttribute(flyout as _, DWMWA_CLOAK, &1, 4) >= 0
+            && IsWindowVisible(flyout as _) != 0
+            && GetWindow(bar as _, GW_HWNDPREV) == predecessor
+    })
+    .await?;
+    require(dismissed, "taskbar-strip-elevated-flyout-cloak-fixture")?;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        wait(
+            app,
+            service,
+            "strip-first-dismissal-check-still-elevated",
+            |_| {
+                native::strip_follow_ups() > follow_ups_before_dismissal
+                    && native::strip_taskbar_elevated()
+            },
+        )
+        .await?;
+        require(
+            native::strip_writes() == writes_while_elevated,
+            "taskbar-strip-dismissal-check-defers-while-elevated",
+        )?;
+        // Changing the simulated band emits no reorder or foreground event.
+        strip_probe_ui(app, || native::set_simulated_higher_band(0, 0)).await?;
+        wait(app, service, "strip-recovers-after-elevated-cloak", |_| {
+            handles_above(shell, bar)
+                && !native::strip_taskbar_elevated()
+                && unsafe { GetForegroundWindow() } as usize == foreground
+        })
+        .await
+    })
+    .await
+    .map_err(|_| "strip-elevated-cloak-recovery-timeout")??;
+    let follow_ups = native::strip_follow_ups();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    require(
+        native::strip_follow_ups() == follow_ups,
+        "taskbar-strip-recovers-after-elevated-flyout-without-polling",
+    )?;
+    strip_probe_ui(app, move || unsafe {
+        ShowWindow(flyout as _, SW_HIDE);
+        DwmSetWindowAttribute(flyout as _, DWMWA_CLOAK, &0, 4);
+        native::set_simulated_higher_band(0, 0);
+        native::set_simulated_higher_band(1, 0);
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+async fn strip_dismissal_check(
+    app: &AppHandle,
+    service: &Service,
+    shell: usize,
+    bar: usize,
+    flyout: usize,
+    other_popup: usize,
+) -> Result<(), String> {
+    use crate::native_windows as native;
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: windows_sys::Win32::Foundation::HWND,
+            attribute: u32,
+            value: *const u32,
+            size: u32,
+        ) -> i32;
+    }
+    const DWMWA_CLOAK: u32 = 13;
+    let foreground = unsafe { GetForegroundWindow() } as usize;
+    let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE;
+    let original_bounds = strip_probe_ui(app, move || unsafe {
+        let mut bounds = RECT::default();
+        GetWindowRect(shell as _, &mut bounds);
+        bounds
+    })
+    .await?;
+    let displaced = strip_probe_ui(app, move || unsafe {
+        SetWindowPos(
+            flyout as _,
+            HWND_TOPMOST,
+            original_bounds.left,
+            original_bounds.top,
+            original_bounds.right - original_bounds.left,
+            original_bounds.bottom - original_bounds.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        ) != 0
+            && SetWindowPos(bar as _, flyout as _, 0, 0, 0, 0, flags) != 0
+            && handles_above(bar, shell)
+    })
+    .await?;
+    require(
+        displaced,
+        "taskbar-strip-overlapping-flyout-above-taskbar-fixture",
+    )?;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait(
+            app,
+            service,
+            "strip-stacks-between-flyout-and-taskbar",
+            |_| unsafe {
+                let mut bounds = RECT::default();
+                handles_above(flyout, shell)
+                    && handles_above(shell, bar)
+                    && GetForegroundWindow() as usize == foreground
+                    && GetWindowRect(shell as _, &mut bounds) != 0
+                    && bounds.left == original_bounds.left
+                    && bounds.top == original_bounds.top
+            },
+        ),
+    )
+    .await
+    .map_err(|_| "strip-overlapping-flyout-order-timeout")??;
+    require(true, "taskbar-strip-reorders-under-overlapping-flyout")?;
+
+    for event in [
+        EVENT_OBJECT_HIDE,
+        EVENT_OBJECT_CLOAKED,
+        EVENT_OBJECT_DESTROY,
+    ] {
+        let before = native::strip_writes();
+        let covered = strip_probe_ui(app, move || unsafe {
+            let mut bounds = RECT::default();
+            GetWindowRect(shell as _, &mut bounds) != 0
+                && SetWindowPos(
+                    flyout as _,
+                    HWND_TOPMOST,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                ) != 0
+                && SetWindowPos(bar as _, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0
+                && (event != EVENT_OBJECT_HIDE
+                    || SetWindowPos(
+                        other_popup as _,
+                        HWND_TOPMOST,
+                        bounds.left,
+                        bounds.top,
+                        30,
+                        30,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    ) != 0)
+                && handles_above(bar, shell)
+        })
+        .await?;
+        require(covered, "taskbar-strip-overlapping-popup-fixture")?;
+        wait(app, service, "strip-recognizes-cover", |_| {
+            native::strip_observed_cover() == Some(flyout)
+        })
+        .await?;
+        require(
+            handles_above(bar, flyout)
+                && handles_above(flyout, shell)
+                && native::strip_writes() == before,
+            "taskbar-strip-leaves-overlapping-popup-above-strip",
+        )?;
+
+        if event == EVENT_OBJECT_HIDE {
+            // The remaining popup prevents a safe insert above the bar.
+            // Dismissal starts a finite series of checks.
+            let follow_ups = native::strip_follow_ups();
+            strip_probe_ui(app, move || unsafe {
+                ShowWindow(other_popup as _, SW_HIDE)
+            })
+            .await?;
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                wait(app, service, "strip-bounded-follow-ups", |_| {
+                    native::strip_follow_ups() >= follow_ups + 3
+                }),
+            )
+            .await
+            .map_err(|_| "strip-follow-up-over-one-second")??;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            require(
+                native::strip_follow_ups() == follow_ups + 3 && native::strip_writes() == before,
+                "taskbar-strip-dismissal-checks-stop-after-budget",
+            )?;
+        }
+
+        let dismissed = strip_probe_ui(app, move || unsafe {
+            let predecessor = GetWindow(shell as _, GW_HWNDPREV);
+            match event {
+                EVENT_OBJECT_HIDE => {
+                    ShowWindow(flyout as _, SW_HIDE);
+                    IsWindowVisible(flyout as _) == 0
+                        && GetWindow(shell as _, GW_HWNDPREV) == predecessor
+                }
+                EVENT_OBJECT_CLOAKED => {
+                    DwmSetWindowAttribute(flyout as _, DWMWA_CLOAK, &1, 4) >= 0
+                        && IsWindowVisible(flyout as _) != 0
+                        && GetWindow(shell as _, GW_HWNDPREV) == predecessor
+                }
+                _ => DestroyWindow(flyout as _) != 0,
+            }
+        })
+        .await?;
+        require(dismissed, "taskbar-strip-dismissal-fixture")?;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait(app, service, "strip-recovers-after-dismissal", |_| {
+                handles_above(shell, bar) && unsafe { GetForegroundWindow() } as usize == foreground
+            }),
+        )
+        .await
+        .map_err(|_| "strip-dismissal-recovery-over-one-second")??;
+        let label = match event {
+            EVENT_OBJECT_HIDE => "taskbar-strip-recovers-after-hide",
+            EVENT_OBJECT_CLOAKED => "taskbar-strip-recovers-after-cloak",
+            _ => "taskbar-strip-recovers-after-destroy",
+        };
+        require(true, label)?;
+        if event == EVENT_OBJECT_CLOAKED {
+            strip_probe_ui(app, move || unsafe {
+                ShowWindow(flyout as _, SW_HIDE);
+                DwmSetWindowAttribute(flyout as _, DWMWA_CLOAK, &0, 4)
+            })
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 fn handles_above(window: usize, anchor: usize) -> bool {
