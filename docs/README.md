@@ -9,6 +9,7 @@ Store design reports, implementation reports, plans, investigation notes, valida
 
 - [GitHub publication and release guide](github-release-guide.md): automated Windows installer/portable draft releases from the `release` branch, plus the earlier manual source-publication procedure.
 - [Publication audit](publication-audit.md): tracked-file/history review, privacy findings, release artifacts, and verification limits.
+- [Version 0.1.7 release notes](v0.1.7-release-notes.md): Taskbar Strip recovery after Show Desktop and calendar dismissal.
 - [Version 0.1.6 release notes](v0.1.6-release-notes.md): Taskbar Strip, two-row tray hover, settings upgrade, and Windows validation.
 - [Version 0.1.5 release notes](v0.1.5-release-notes.md): diagnostics, account-notification correction, and compact widget improvements from that release.
 - [Version 0.1.3 release notes](v0.1.3-release-notes.md): earlier unreleased draft with compact widget sizing and warning-spacing improvements, carried forward into the current development version.
